@@ -435,7 +435,7 @@ function readJsonFile<T>(filePath: string): T {
 function unquoteYamlScalar(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    return trimmed.slice(1, -1).replace(/\\([\\"])/g, "$1");
   }
   if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
     return trimmed.slice(1, -1).replace(/''/g, "'");
@@ -853,7 +853,11 @@ function formatDelta(before: number, after: number): string {
 }
 
 function escapeMarkdownCell(text: string): string {
-  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ")
+    .trim();
 }
 
 function formatAdvisoryLink(advisoryId: string, url: string): string {
