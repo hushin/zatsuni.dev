@@ -39,6 +39,9 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Deploy dry-run
+        run: pnpm exec cf deploy ./dist --dry-run
+
       - name: Install Playwright browser
         run: pnpm exec playwright install --with-deps chromium
 

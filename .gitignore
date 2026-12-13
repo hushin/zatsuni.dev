@@ -29,3 +29,9 @@ pnpm-debug.log*
 
 # lefthook local configuration
 lefthook-local.yml
+
+# cloudflare
+.cloudflare/
+.dev.vars*
+!.dev.vars.example
+!.env.example
