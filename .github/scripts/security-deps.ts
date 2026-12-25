@@ -877,12 +877,200 @@ interface RemainingRow {
   reasonLabel: string;
 }
 
+interface DependabotAlert {
+  number?: number;
+  state?: string;
+  html_url?: string;
+  dependency?: {
+    package?: {
+      ecosystem?: string;
+      name?: string;
+    };
+    manifest_path?: string;
+  };
+  security_advisory?: {
+    ghsa_id?: string;
+    cve_id?: string | null;
+    summary?: string;
+    severity?: string;
+  };
+  security_vulnerability?: {
+    vulnerable_version_range?: string;
+    first_patched_version?: {
+      identifier?: string;
+    } | null;
+  };
+}
+
+type GeminiFallbackStatus =
+  | "not_needed"
+  | "applied"
+  | "no_changes"
+  | "rolled_back"
+  | "failed"
+  | "skipped_no_key"
+  | "skipped_by_input";
+
+const GEMINI_STATUS_LABELS: Record<GeminiFallbackStatus, string> = {
+  not_needed: "不要（Step 1-2 の決定論更新のみで解消）",
+  applied: "適用済み（残存アドバイザリに対し修正を適用）",
+  no_changes: "変更なし（調査の結果、安全な自動修正を見送り）",
+  rolled_back: "ロールバック（変更検証に失敗したため Step 2 の状態へ復元）",
+  failed: "実行失敗（Step 2 の状態を維持して継続）",
+  skipped_no_key: "スキップ（`GEMINI_API_KEY` シークレット未設定のため未実行）",
+  skipped_by_input: "スキップ（`workflow_dispatch` の設定により無効化）",
+};
+
+function normalizeGeminiStatus(
+  value: string | undefined
+): GeminiFallbackStatus {
+  if (
+    value === "not_needed" ||
+    value === "applied" ||
+    value === "no_changes" ||
+    value === "rolled_back" ||
+    value === "failed" ||
+    value === "skipped_no_key" ||
+    value === "skipped_by_input"
+  ) {
+    return value;
+  }
+  return "not_needed";
+}
+
+function runPrepareLlmContext(
+  auditStep2Path: string,
+  dependabotPath: string,
+  overridesResultPath: string,
+  outputMdPath: string
+): void {
+  const auditReport = readJsonFile<AuditReport>(auditStep2Path);
+  const dependabotAlerts = fs.existsSync(dependabotPath)
+    ? readJsonFile<DependabotAlert[]>(dependabotPath)
+    : [];
+  const overridesResult = fs.existsSync(overridesResultPath)
+    ? readJsonFile<ApplyOverridesResult>(overridesResultPath)
+    : { applied: [], skipped: [] };
+
+  const advisories = Object.values(auditReport.advisories ?? {}).sort(
+    (a, b) => {
+      const sevCmp =
+        severityRank(normalizeSeverity(a.severity)) -
+        severityRank(normalizeSeverity(b.severity));
+      if (sevCmp !== 0) return sevCmp;
+      return a.module_name.localeCompare(b.module_name);
+    }
+  );
+
+  const openAlerts = Array.isArray(dependabotAlerts)
+    ? dependabotAlerts.filter(a => !a.state || a.state === "open")
+    : [];
+
+  const lines: string[] = [];
+  lines.push("# Remaining Security Advisories Context");
+  lines.push("");
+  lines.push(
+    "Step 1 (`pnpm update`) and Step 2 (deterministic same-major `overrides`) have already completed."
+  );
+  lines.push("");
+
+  lines.push(`## Remaining \`pnpm audit\` Advisories (${advisories.length})`);
+  lines.push("");
+  if (advisories.length === 0) {
+    lines.push("None.");
+  } else {
+    for (const adv of advisories) {
+      const id = adv.github_advisory_id || String(adv.id);
+      const severity = normalizeSeverity(adv.severity);
+      const versions = Array.from(
+        new Set((adv.findings ?? []).map(f => f.version).filter(Boolean))
+      );
+      const paths = Array.from(
+        new Set((adv.findings ?? []).flatMap(f => f.paths ?? []))
+      );
+      lines.push(
+        `- **${adv.module_name}** (${severity}) — ${id}: ${adv.title ?? "(no title)"}`
+      );
+      lines.push(`  - Installed: \`${versions.join(", ") || "unknown"}\``);
+      lines.push(
+        `  - Vulnerable: \`${adv.vulnerable_versions ?? "unknown"}\` / Patched: \`${adv.patched_versions ?? "unknown"}\``
+      );
+      if (paths.length > 0) {
+        lines.push(`  - Paths: ${paths.map(p => `\`${p}\``).join(", ")}`);
+      }
+      if (adv.url) {
+        lines.push(`  - URL: ${adv.url}`);
+      }
+    }
+  }
+  lines.push("");
+
+  lines.push(`## Open Dependabot Alerts on \`main\` (${openAlerts.length})`);
+  lines.push("");
+  if (openAlerts.length === 0) {
+    lines.push("None (or unavailable).");
+  } else {
+    for (const alert of openAlerts) {
+      const pkg = alert.dependency?.package?.name ?? "unknown";
+      const eco = alert.dependency?.package?.ecosystem ?? "unknown";
+      const manifest = alert.dependency?.manifest_path ?? "unknown";
+      const sev = alert.security_advisory?.severity ?? "unknown";
+      const ghsa = alert.security_advisory?.ghsa_id ?? "";
+      const cve = alert.security_advisory?.cve_id ?? "";
+      const summary = alert.security_advisory?.summary ?? "(no summary)";
+      const vulnRange =
+        alert.security_vulnerability?.vulnerable_version_range ?? "unknown";
+      const firstPatched =
+        alert.security_vulnerability?.first_patched_version?.identifier ??
+        "none";
+      lines.push(
+        `- Alert #${alert.number ?? "?"} **${pkg}** (${eco}, ${sev}, manifest: \`${manifest}\`) — ${ghsa}${cve ? ` / ${cve}` : ""}: ${summary}`
+      );
+      lines.push(
+        `  - Vulnerable: \`${vulnRange}\` / First patched: \`${firstPatched}\``
+      );
+    }
+  }
+  lines.push("");
+
+  lines.push("## Step 2 Deterministic Override Summary");
+  lines.push("");
+  lines.push(`- Applied overrides: ${overridesResult.applied.length}`);
+  lines.push(`- Skipped findings: ${overridesResult.skipped.length}`);
+  for (const item of overridesResult.skipped) {
+    lines.push(
+      `  - \`${item.packageName}@${item.installedVersion}\` (${item.advisoryId}, patched \`${item.patchedVersions || "-"}\`): ${item.reasonLabel}`
+    );
+  }
+  lines.push("");
+
+  const outDir = path.dirname(outputMdPath);
+  if (outDir && outDir !== ".") {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+  fs.writeFileSync(outputMdPath, `${lines.join("\n")}\n`, "utf-8");
+
+  process.stdout.write(
+    `${JSON.stringify({
+      remainingAuditCount: advisories.length,
+      openDependabotCount: openAlerts.length,
+    })}\n`
+  );
+}
+
+function readOptionalTextFile(filePath: string | undefined): string {
+  if (!filePath || !fs.existsSync(filePath)) return "";
+  return fs.readFileSync(filePath, "utf-8").trim();
+}
+
 function runRenderPrBody(
   beforePath: string,
   afterPath: string,
   resultPath: string,
   checksPassedArg: string,
-  overrideInstallFailedArg: string
+  overrideInstallFailedArg: string,
+  geminiStatusArg?: string,
+  geminiSummaryPath?: string
 ): void {
   const beforeReport = readJsonFile<AuditReport>(beforePath);
   const afterReport = readJsonFile<AuditReport>(afterPath);
@@ -890,6 +1078,8 @@ function runRenderPrBody(
 
   const checksPassed = checksPassedArg === "true";
   const overrideInstallFailed = overrideInstallFailedArg === "true";
+  const geminiStatus = normalizeGeminiStatus(geminiStatusArg);
+  const geminiSummary = readOptionalTextFile(geminiSummaryPath);
 
   const beforeCounts = countVulnerabilities(beforeReport);
   const afterCounts = countVulnerabilities(afterReport);
@@ -898,9 +1088,15 @@ function runRenderPrBody(
 
   const lines: string[] = [];
 
-  lines.push(
-    "Dependabot が自動修正できない間接依存のセキュリティ脆弱性に対し、`pnpm update` と同一メジャー内（`major >= 1`）の `pnpm-workspace.yaml` `overrides` による自動更新を実施しました。"
-  );
+  if (geminiStatus === "applied") {
+    lines.push(
+      "Dependabot が自動修正できないセキュリティ脆弱性に対し、`pnpm update`・同一メジャー内 `overrides` に加えて、残存アドバイザリに対する Gemini CLI フォールバックによる自動更新を実施しました。"
+    );
+  } else {
+    lines.push(
+      "Dependabot が自動修正できない間接依存のセキュリティ脆弱性に対し、`pnpm update` と同一メジャー内（`major >= 1`）の `pnpm-workspace.yaml` `overrides` による自動更新を実施しました。"
+    );
+  }
   lines.push("");
 
   if (!checksPassed) {
@@ -915,6 +1111,14 @@ function runRenderPrBody(
     lines.push("> [!WARNING]");
     lines.push(
       "> `overrides` 適用後の `pnpm install` が失敗したため（`minimumReleaseAge` のクールダウン期間中など）、`overrides` をロールバックして `pnpm update` のみの変更に留めています。"
+    );
+    lines.push("");
+  }
+
+  if (geminiStatus === "rolled_back" || geminiStatus === "failed") {
+    lines.push("> [!WARNING]");
+    lines.push(
+      "> Gemini CLI フォールバックの実行または検証に失敗したため、Step 2 までの決定論的な変更のみを維持しています。ワークフローログを確認してください。"
     );
     lines.push("");
   }
@@ -943,7 +1147,7 @@ function runRenderPrBody(
       : "- ステータス: **Failed**（一部チェック失敗・Draft PR）"
   );
   lines.push(
-    "- 実行項目: `pnpm install --frozen-lockfile` / `pnpm format:check` / `pnpm astro check` / `pnpm build` / `pnpm test:aria`"
+    "- 実行項目: `pnpm install --frozen-lockfile` / `pnpm format:check` / `pnpm astro check` / `pnpm build` / `pnpm exec cf deploy ./dist --dry-run` / `pnpm test:aria`"
   );
   lines.push(
     "- 備考: `GITHUB_TOKEN` で作成した PR は `ci.yml` を発火しないため、本ワークフロー内で同等チェックを実行しています。"
@@ -951,7 +1155,9 @@ function runRenderPrBody(
   lines.push("");
 
   // Applied overrides
-  lines.push("## 適用した `overrides`（`pnpm-workspace.yaml`）");
+  lines.push(
+    "## 適用した `overrides`（Step 2: 決定論的 `pnpm-workspace.yaml`）"
+  );
   lines.push("");
   if (result.applied.length === 0) {
     lines.push(
@@ -979,7 +1185,17 @@ function runRenderPrBody(
   }
   lines.push("");
 
-  // Skipped & remaining advisories
+  // Gemini CLI fallback section
+  lines.push("## LLM フォールバック（Step 3: Gemini CLI）");
+  lines.push("");
+  lines.push(`- ステータス: ${GEMINI_STATUS_LABELS[geminiStatus]}`);
+  if (geminiSummary) {
+    lines.push("");
+    lines.push(geminiSummary);
+  }
+  lines.push("");
+
+  // Remaining advisories
   lines.push("## 見送り・残存アドバイザリ一覧");
   lines.push("");
 
@@ -1040,22 +1256,6 @@ function runRenderPrBody(
     }
   }
 
-  // Also include any skipped advisories not already listed
-  for (const [key, item] of skippedByKey.entries()) {
-    if (!remainingMap.has(key)) {
-      remainingMap.set(key, {
-        packageName: item.packageName,
-        installedVersion: item.installedVersion,
-        patchedVersions: item.patchedVersions || "-",
-        severity: item.severity,
-        advisoryId: item.advisoryId,
-        title: item.title,
-        url: item.url,
-        reasonLabel: item.reasonLabel,
-      });
-    }
-  }
-
   const remainingRows = Array.from(remainingMap.values()).sort((a, b) => {
     const sevCmp = severityRank(a.severity) - severityRank(b.severity);
     if (sevCmp !== 0) return sevCmp;
@@ -1088,7 +1288,8 @@ function printUsage(): void {
     [
       "Usage:",
       "  node --experimental-strip-types .github/scripts/security-deps.ts apply-overrides <audit-json-path> <result-json-path> [pnpm-workspace.yaml]",
-      "  node --experimental-strip-types .github/scripts/security-deps.ts render-pr-body <before.json> <after.json> <result.json> <checksPassed> <overrideInstallFailed>",
+      "  node --experimental-strip-types .github/scripts/security-deps.ts prepare-llm-context <audit-step2.json> <dependabot-alerts.json> <overrides-result.json> <output-md-path>",
+      "  node --experimental-strip-types .github/scripts/security-deps.ts render-pr-body <before.json> <after.json> <result.json> <checksPassed> <overrideInstallFailed> [geminiStatus] [geminiSummaryPath]",
     ].join("\n")
   );
 }
@@ -1110,6 +1311,27 @@ function main(): void {
     return;
   }
 
+  if (command === "prepare-llm-context") {
+    const [auditStep2Path, dependabotPath, overridesResultPath, outputMdPath] =
+      args;
+    if (
+      !auditStep2Path ||
+      !dependabotPath ||
+      !overridesResultPath ||
+      !outputMdPath
+    ) {
+      printUsage();
+      process.exit(1);
+    }
+    runPrepareLlmContext(
+      auditStep2Path,
+      dependabotPath,
+      overridesResultPath,
+      outputMdPath
+    );
+    return;
+  }
+
   if (command === "render-pr-body") {
     const [
       beforePath,
@@ -1117,6 +1339,8 @@ function main(): void {
       resultPath,
       checksPassedArg,
       overrideInstallFailedArg,
+      geminiStatusArg,
+      geminiSummaryPath,
     ] = args;
     if (
       !beforePath ||
@@ -1133,7 +1357,9 @@ function main(): void {
       afterPath,
       resultPath,
       checksPassedArg,
-      overrideInstallFailedArg
+      overrideInstallFailedArg,
+      geminiStatusArg,
+      geminiSummaryPath
     );
     return;
   }
