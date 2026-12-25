@@ -5,6 +5,12 @@ on:
     # 毎週火曜 09:00 JST (00:00 UTC)
     - cron: "0 0 * * 2"
   workflow_dispatch:
+    inputs:
+      run_llm:
+        description: "Run Gemini CLI fallback for advisories unresolved by deterministic steps"
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -15,9 +21,11 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-slim
+    timeout-minutes: 25
     permissions:
       contents: write
       pull-requests: write
+      security-events: read
     env:
       # ARIA snapshotの日時表記はJST基準で生成しているため、CIもJSTに合わせる
       TZ: Asia/Tokyo
@@ -41,6 +49,8 @@ jobs:
 
       - name: Audit before update
         id: audit_before
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           set +e
@@ -57,8 +67,19 @@ jobs:
             }
             console.log(Object.keys(data.advisories).length);
           ')
-          echo "Before advisories: $COUNT (exit=$AUDIT_EXIT)"
-          if [ "$COUNT" -gt 0 ]; then
+
+          if gh api --paginate "repos/${GITHUB_REPOSITORY}/dependabot/alerts?state=open&per_page=100" > /tmp/dependabot-before.json 2>/dev/null; then
+            DEPENDABOT_COUNT=$(jq 'length' /tmp/dependabot-before.json)
+          else
+            echo "[]" > /tmp/dependabot-before.json
+            DEPENDABOT_COUNT=0
+            echo "::warning::Failed to fetch Dependabot alerts; continuing with pnpm audit only."
+          fi
+
+          echo "Before advisories: audit=$COUNT (exit=$AUDIT_EXIT), dependabot=$DEPENDABOT_COUNT"
+          echo "audit_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "dependabot_count=$DEPENDABOT_COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ] || [ "$DEPENDABOT_COUNT" -gt 0 ]; then
             echo "has_vulns=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_vulns=false" >> "$GITHUB_OUTPUT"
@@ -69,6 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm update
+          cp package.json /tmp/package.json.step1
           cp pnpm-workspace.yaml /tmp/pnpm-workspace.yaml.step1
           cp pnpm-lock.yaml /tmp/pnpm-lock.yaml.step1
 
@@ -97,20 +119,223 @@ jobs:
             if ! pnpm install --no-frozen-lockfile; then
               echo "::warning::pnpm install failed after applying overrides; rolling back to Step 1 state."
               OVERRIDE_INSTALL_FAILED=true
+              cp /tmp/package.json.step1 package.json
               cp /tmp/pnpm-workspace.yaml.step1 pnpm-workspace.yaml
               cp /tmp/pnpm-lock.yaml.step1 pnpm-lock.yaml
               pnpm install --frozen-lockfile
             fi
           fi
 
+          cp package.json /tmp/package.json.step2
+          cp pnpm-workspace.yaml /tmp/pnpm-workspace.yaml.step2
+          cp pnpm-lock.yaml /tmp/pnpm-lock.yaml.step2
+
           echo "install_failed=$OVERRIDE_INSTALL_FAILED" >> "$GITHUB_OUTPUT"
 
-      - name: Format pnpm-workspace.yaml and detect changes
+      - name: Step 3a - Assess remaining advisories for Gemini CLI fallback
+        id: step2_check
+        if: steps.audit_before.outputs.has_vulns == 'true'
+        env:
+          GEMINI_API_KEY_VALUE: ${{ secrets.GEMINI_API_KEY }}
+          AUDIT_BEFORE_COUNT: ${{ steps.audit_before.outputs.audit_count }}
+          DEPENDABOT_BEFORE_COUNT: ${{ steps.audit_before.outputs.dependabot_count }}
+          RUN_LLM_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.run_llm == false && 'false' || 'true' }}
+        run: |
+          set -euo pipefail
+          pnpm audit --json > /tmp/audit-step2.json || true
+
+          SUMMARY_JSON=$(node --experimental-strip-types .github/scripts/security-deps.ts \
+            prepare-llm-context \
+            /tmp/audit-step2.json \
+            /tmp/dependabot-before.json \
+            /tmp/overrides-result.json \
+            /tmp/llm-context.md)
+
+          REMAINING_AUDIT=$(echo "$SUMMARY_JSON" | jq -r '.remainingAuditCount')
+          OPEN_DEPENDABOT=$(echo "$SUMMARY_JSON" | jq -r '.openDependabotCount')
+          echo "After Step 2: remainingAudit=$REMAINING_AUDIT, openDependabotOnMain=$OPEN_DEPENDABOT"
+
+          # Trigger LLM fallback if pnpm audit still reports advisories in the working tree,
+          # or if Dependabot reported alerts that pnpm audit did not see at all.
+          NEEDS_LLM=false
+          if [ "$REMAINING_AUDIT" -gt 0 ]; then
+            NEEDS_LLM=true
+          elif [ "$AUDIT_BEFORE_COUNT" -eq 0 ] && [ "$DEPENDABOT_BEFORE_COUNT" -gt 0 ]; then
+            NEEDS_LLM=true
+          fi
+
+          KEY_CONFIGURED=false
+          if [ -n "$GEMINI_API_KEY_VALUE" ]; then
+            KEY_CONFIGURED=true
+          fi
+
+          SHOULD_RUN_LLM=false
+          if [ "$NEEDS_LLM" = "true" ] && [ "$KEY_CONFIGURED" = "true" ] && [ "$RUN_LLM_INPUT" = "true" ]; then
+            SHOULD_RUN_LLM=true
+          elif [ "$NEEDS_LLM" = "true" ] && [ "$KEY_CONFIGURED" = "false" ]; then
+            echo "::notice::Remaining advisories require LLM fallback, but GEMINI_API_KEY secret is not configured."
+          fi
+
+          {
+            echo "needs_llm=$NEEDS_LLM"
+            echo "key_configured=$KEY_CONFIGURED"
+            echo "run_llm_input=$RUN_LLM_INPUT"
+            echo "should_run_llm=$SHOULD_RUN_LLM"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Step 3b - Run Gemini CLI fallback for remaining advisories
+        id: gemini_fallback
+        if: steps.step2_check.outputs.should_run_llm == 'true'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_model: ${{ vars.GEMINI_MODEL }}
+          gemini_cli_version: ${{ vars.GEMINI_CLI_VERSION || 'latest' }}
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 25
+              }
+            }
+          prompt: |
+            You are running inside a GitHub Actions security dependency update workflow for the Astro blog repository `zatsuni.dev`.
+
+            Step 1 (`pnpm update`) and Step 2 (same-major `pnpm-workspace.yaml` `overrides`) have already run, but security advisories remain.
+            Read `/tmp/llm-context.md` first for the full list of remaining `pnpm audit` advisories, open Dependabot alerts, and Step 2 results.
+
+            ## Goal
+            Safely resolve as many remaining security advisories as possible with minimal, well-verified dependency changes.
+
+            ## Rules
+            1. Investigate each remaining advisory thoroughly:
+               - Run `pnpm why <pkg>` to inspect the dependency chain.
+               - Inspect available npm versions, dependencies, `engines`, `type`, and publish times (`npm view <pkg> dist-tags dependencies engines type time`).
+               - Determine whether the safest resolution is:
+                 - updating a direct dependency in `package.json` (if compatible),
+                 - updating `packageManager` in `package.json` (e.g., `pnpm` itself when `packageManagerDependencies>pnpm` is vulnerable), or
+                 - adding targeted `overrides` in `pnpm-workspace.yaml` (including cross-major overrides only when you verify compatibility with the parent package and Node version in `.node-version`).
+            2. Respect supply-chain policies:
+               - NEVER remove or lower `minimumReleaseAge` in `pnpm-workspace.yaml`.
+               - If a patched version is still inside the cooldown window (`minimumReleaseAge`) or causes incompatibility, skip it and explain why.
+            3. Allowed file modifications ONLY:
+               - `package.json`
+               - `pnpm-workspace.yaml`
+               - `pnpm-lock.yaml` (via `pnpm install --no-frozen-lockfile`)
+               - Do NOT modify any source files (`src/`), tests (`tests/`), configs, or workflow files.
+               - Do NOT run `git commit`, `git push`, `gh pr`, or mutate git history. The workflow handles git, full CI checks, and PR creation after you finish.
+            4. Verify your changes before finishing:
+               - `pnpm install --no-frozen-lockfile`
+               - `pnpm audit`
+               - `pnpm astro check`
+               - `pnpm build`
+               - If you added a cross-major override for a transitive package (e.g. `svgo` / `css-select`), run a small Node smoke check to verify runtime compatibility if practical.
+            5. Write a concise Japanese Markdown summary (without top-level `#` headings; use bullet points or `###` subheadings) to `/tmp/gemini-summary.md` describing:
+               - What advisories were investigated
+               - What changes were applied and why they are safe
+               - Verification results
+               - Any advisories intentionally left unresolved and why
+
+      - name: Step 3c - Guard and validate Gemini CLI changes
+        id: gemini_guard
+        if: steps.audit_before.outputs.has_vulns == 'true'
+        env:
+          NEEDS_LLM: ${{ steps.step2_check.outputs.needs_llm }}
+          KEY_CONFIGURED: ${{ steps.step2_check.outputs.key_configured }}
+          RUN_LLM_INPUT: ${{ steps.step2_check.outputs.run_llm_input }}
+          GEMINI_OUTCOME: ${{ steps.gemini_fallback.outcome }}
+          GEMINI_RESPONSE: ${{ steps.gemini_fallback.outputs.summary }}
+        run: |
+          set -euo pipefail
+
+          # Always clean up Gemini CLI runtime artifacts before checking git status
+          rm -rf .gemini gemini-artifacts
+
+          if [ "$NEEDS_LLM" != "true" ]; then
+            echo "status=not_needed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$RUN_LLM_INPUT" != "true" ]; then
+            echo "status=skipped_by_input" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$KEY_CONFIGURED" != "true" ]; then
+            echo "status=skipped_no_key" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          restore_step2() {
+            cp /tmp/package.json.step2 package.json
+            cp /tmp/pnpm-workspace.yaml.step2 pnpm-workspace.yaml
+            cp /tmp/pnpm-lock.yaml.step2 pnpm-lock.yaml
+            git checkout -- . ':!package.json' ':!pnpm-workspace.yaml' ':!pnpm-lock.yaml' 2>/dev/null || true
+            git clean -fd
+            pnpm install --frozen-lockfile
+          }
+
+          if [ "$GEMINI_OUTCOME" != "success" ]; then
+            echo "::warning::Gemini CLI fallback failed (outcome=$GEMINI_OUTCOME); rolling back to Step 2 state."
+            rm -f /tmp/gemini-summary.md
+            restore_step2
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Revert any edits or untracked files outside the allowed dependency manifests
+          git checkout -- . ':!package.json' ':!pnpm-workspace.yaml' ':!pnpm-lock.yaml' 2>/dev/null || true
+          git clean -fd
+
+          # Fallback to action summary output if Gemini did not write /tmp/gemini-summary.md
+          if [ ! -s /tmp/gemini-summary.md ] && [ -n "$GEMINI_RESPONSE" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const text = (process.env.GEMINI_RESPONSE || "").trim().slice(0, 4000);
+              if (text) fs.writeFileSync("/tmp/gemini-summary.md", text + "\n", "utf8");
+            '
+          fi
+
+          # Check whether Gemini actually changed anything relative to Step 2
+          if cmp -s package.json /tmp/package.json.step2 \
+            && cmp -s pnpm-workspace.yaml /tmp/pnpm-workspace.yaml.step2 \
+            && cmp -s pnpm-lock.yaml /tmp/pnpm-lock.yaml.step2; then
+            echo "Gemini CLI made no dependency file changes."
+            echo "status=no_changes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Enforce supply-chain invariant: minimumReleaseAge must remain >= 1440
+          MIN_RELEASE_AGE=$(sed -nE 's/^minimumReleaseAge:[[:space:]]*([0-9]+).*/\1/p' pnpm-workspace.yaml | head -n 1 || true)
+          if [ -z "$MIN_RELEASE_AGE" ] || [ "$MIN_RELEASE_AGE" -lt 1440 ]; then
+            echo "::warning::Gemini CLI lowered or removed minimumReleaseAge; rolling back to Step 2 state."
+            rm -f /tmp/gemini-summary.md
+            restore_step2
+            echo "status=rolled_back" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Verify lockfile consistency and supply-chain policies
+          if ! pnpm install --frozen-lockfile; then
+            echo "::warning::pnpm install --frozen-lockfile failed after Gemini CLI changes; rolling back to Step 2 state."
+            rm -f /tmp/gemini-summary.md
+            restore_step2
+            echo "status=rolled_back" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Gemini CLI changes validated successfully."
+          echo "status=applied" >> "$GITHUB_OUTPUT"
+
+      - name: Format manifests and detect changes
         id: changes
         if: steps.audit_before.outputs.has_vulns == 'true'
         run: |
           set -euo pipefail
-          pnpm exec prettier --write pnpm-workspace.yaml
+          pnpm exec prettier --write package.json pnpm-workspace.yaml
           if git diff --quiet -- package.json pnpm-workspace.yaml pnpm-lock.yaml; then
             echo "No dependency changes detected."
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
@@ -151,6 +376,12 @@ jobs:
         continue-on-error: true
         run: pnpm build
 
+      - name: CI check - Deploy dry-run
+        id: check_deploy
+        if: steps.changes.outputs.has_changes == 'true'
+        continue-on-error: true
+        run: pnpm exec cf deploy ./dist --dry-run
+
       - name: CI check - Install Playwright browser
         id: check_playwright
         if: steps.changes.outputs.has_changes == 'true'
@@ -171,6 +402,7 @@ jobs:
           OUTCOME_FORMAT: ${{ steps.check_format.outcome }}
           OUTCOME_TYPE: ${{ steps.check_type.outcome }}
           OUTCOME_BUILD: ${{ steps.check_build.outcome }}
+          OUTCOME_DEPLOY: ${{ steps.check_deploy.outcome }}
           OUTCOME_PLAYWRIGHT: ${{ steps.check_playwright.outcome }}
           OUTCOME_ARIA: ${{ steps.check_aria.outcome }}
         run: |
@@ -179,6 +411,7 @@ jobs:
             && [ "$OUTCOME_FORMAT" = "success" ] \
             && [ "$OUTCOME_TYPE" = "success" ] \
             && [ "$OUTCOME_BUILD" = "success" ] \
+            && [ "$OUTCOME_DEPLOY" = "success" ] \
             && [ "$OUTCOME_PLAYWRIGHT" = "success" ] \
             && [ "$OUTCOME_ARIA" = "success" ]; then
             echo "passed=true" >> "$GITHUB_OUTPUT"
@@ -193,10 +426,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECKS_PASSED: ${{ steps.ci_summary.outputs.passed }}
           OVERRIDE_INSTALL_FAILED: ${{ steps.overrides.outputs.install_failed }}
+          GEMINI_STATUS: ${{ steps.gemini_guard.outputs.status }}
         run: |
           set -euo pipefail
           BRANCH="chore/security-deps-update"
-          PR_TITLE="chore(deps): fix transitive security advisories"
+          PR_TITLE="chore(deps): fix security advisories"
+
+          SUMMARY_FILE=""
+          if [ -s /tmp/gemini-summary.md ]; then
+            SUMMARY_FILE="/tmp/gemini-summary.md"
+          fi
 
           node --experimental-strip-types .github/scripts/security-deps.ts \
             render-pr-body \
@@ -205,6 +444,8 @@ jobs:
             /tmp/overrides-result.json \
             "$CHECKS_PASSED" \
             "$OVERRIDE_INSTALL_FAILED" \
+            "$GEMINI_STATUS" \
+            "$SUMMARY_FILE" \
             > /tmp/pr-body.md
 
           git config user.name "github-actions[bot]"
