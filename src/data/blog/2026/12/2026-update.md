@@ -3,7 +3,7 @@ pubDatetime: 2026-12-31T17:39:00.000+09:00
 modDatetime:
 title: 2026年末近況報告 結婚・転職・引越
 featured: false
-draft: true
+draft: false
 sns_shared: false
 tags:
   - life
