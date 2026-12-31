@@ -4,7 +4,7 @@ modDatetime:
 title: 2026年末近況報告 結婚・転職・引越
 featured: false
 draft: false
-sns_shared: false
+sns_shared: true
 tags:
   - life
 description: "2026年の近況報告です。結婚・転職・引っ越しとライフイベントが重なった一年を振り返ります。"
