@@ -1,4 +1,3 @@
-import { addSnsSharedToFile } from "./lib/frontmatter.ts";
 import {
   getChangedFiles,
   getPostsToShare,
@@ -11,15 +10,18 @@ import { postToBluesky } from "./lib/bluesky.ts";
  * Main function
  */
 async function main(): Promise<void> {
-  const specificFile = process.argv[2];
-  const dryRun = process.argv.includes("--dry-run");
+  const args = process.argv.slice(2);
+  const dryRun = args.includes("--dry-run");
+  const specificFile = args.find(arg => !arg.startsWith("--"));
 
   console.log("Starting SNS share process...");
 
   const changedFiles = getChangedFiles(specificFile);
   console.log(`Found ${changedFiles.length} changed file(s):`, changedFiles);
 
-  const postsToShare = getPostsToShare(changedFiles);
+  const postsToShare = getPostsToShare(changedFiles, {
+    isManual: Boolean(specificFile),
+  });
   console.log(`Posts to share: ${postsToShare.length}`);
 
   // Wait for Cloudflare deployment to complete before sharing
@@ -38,7 +40,7 @@ async function main(): Promise<void> {
     console.log(`---------------\n`);
 
     if (dryRun) {
-      console.log("[DRY RUN] Would post to X and Bluesky, then update file");
+      console.log("[DRY RUN] Would post to X and Bluesky");
       continue;
     }
 
@@ -51,11 +53,7 @@ async function main(): Promise<void> {
     console.log(`X: ${xSuccess ? "success" : "failed"}`);
     console.log(`Bluesky: ${blueskySuccess ? "success" : "failed"}`);
 
-    // Only mark as shared if both succeed
-    if (xSuccess && blueskySuccess) {
-      console.log(`Updating ${post.filePath} with sns_shared: true`);
-      addSnsSharedToFile(post.filePath);
-    } else {
+    if (!xSuccess || !blueskySuccess) {
       console.error(`Failed to post: ${post.frontmatter.title}`);
       if (!xSuccess) console.error("  - X posting failed");
       if (!blueskySuccess) console.error("  - Bluesky posting failed");
