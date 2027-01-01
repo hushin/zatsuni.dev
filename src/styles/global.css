@@ -25,6 +25,40 @@ html {
   scrollbar-gutter: stable;
 }
 
+@layer base {
+  :root {
+    text-autospace: normal;
+    text-spacing-trim: trim-start;
+    line-break: strict;
+    overflow-wrap: anywhere;
+  }
+
+  pre,
+  code {
+    text-autospace: no-autospace;
+    text-spacing-trim: space-all;
+  }
+
+  time {
+    text-autospace: no-autospace;
+  }
+
+  input:not([type="button" i], [type="submit" i], [type="reset" i]),
+  textarea,
+  [contenteditable] {
+    text-autospace: no-autospace;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    text-wrap: balance;
+  }
+}
+
 /* Typography Plugin Link Customization */
 .prose a {
   @apply text-primary decoration-primary/30 underline decoration-1 underline-offset-2;
